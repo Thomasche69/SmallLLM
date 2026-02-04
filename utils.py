@@ -137,3 +137,168 @@ def evaluate_model(model: nn.Module, val_loader: DataLoader, config: ModelConfig
     model.train()
     return {'val_loss': avg_loss, 'val_accuracy': accuracy, 'val_perplexity': perplexity}
 
+
+
+
+def load_trained_model(cache = True,model_path: str = "final_model.pt"):
+    """Load a trained model from checkpoint"""
+    print(f" Loading model from {model_path}")
+
+
+    # Add ModelConfig to safe globals for PyTorch 2.6+
+    from torch.serialization import add_safe_globals
+    add_safe_globals([ModelConfig])
+
+    try:
+        checkpoint = torch.load(model_path, map_location='cpu')
+        config = checkpoint['config']
+    except Exception as e:
+        print(f"⚠️ Error loading with weights_only=True, trying with weights_only=False...")
+        checkpoint = torch.load(model_path, map_location='cpu', weights_only=False)
+        config = checkpoint['config']
+
+    # Create model with same config
+    model = MinimalLLM(cache, config)
+    model.load_state_dict(checkpoint['model_state_dict'])
+
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+    model = model.to(device)
+    model.eval()
+
+    print(f"✅ Model loaded successfully")
+    print(f"   Parameters: {sum(p.numel() for p in model.parameters()):,}")
+    print(f"   Device: {device}")
+
+    return model, config
+
+def generate_text(cache, model: nn.Module, tokenizer, prompt: str, max_length: int = 100,
+                 temperature: float = 0.8, top_k: int = 50, top_p: float = 0.9):
+    model.eval()
+    device = next(model.parameters()).device
+
+    # Reset KV cache at start of generation
+    input_ids = tokenizer.encode(prompt, add_special_tokens=False, return_tensors='pt').to(device)
+    generated_ids = input_ids.clone()
+    start_pos = 0
+
+    with torch.no_grad():
+        for _ in range(max_length):
+            if cache:
+                input_token = generated_ids if start_pos == 0 else generated_ids[:, -1:]
+                logits = model(input_token, start_pos=start_pos, return_aux_losses = False)
+                start_pos += input_token.shape[1]
+            else:
+                input_token = generated_ids
+                logits = model(input_token, return_aux_losses = False)
+                start_pos = 0  # Not used in non-cache mode
+
+
+            next_token_logits = logits[0, -1, :] / temperature
+
+            # Apply top-k filtering
+            if top_k > 0:
+                top_k_logits, top_k_indices = torch.topk(next_token_logits, top_k)
+                next_token_logits = torch.full_like(next_token_logits, float('-inf'))
+                next_token_logits[top_k_indices] = top_k_logits
+
+            # Apply top-p (nucleus) filtering
+            if top_p < 1.0:
+                sorted_logits, sorted_indices = torch.sort(next_token_logits, descending=True)
+                cumulative_probs = torch.cumsum(F.softmax(sorted_logits, dim=-1), dim=-1)
+                sorted_indices_to_remove = cumulative_probs > top_p
+                sorted_indices_to_remove[1:] = sorted_indices_to_remove[:-1].clone()
+                sorted_indices_to_remove[0] = 0
+                indices_to_remove = sorted_indices[sorted_indices_to_remove]
+                next_token_logits[indices_to_remove] = float('-inf')
+
+            # Sample next token
+            probs = F.softmax(next_token_logits, dim=-1)
+            next_token = torch.multinomial(probs, num_samples=1)
+
+            # Append to generated sequence - FIX: ensure same dimensions
+            next_token = next_token.unsqueeze(0)  # Add batch dimension
+            generated_ids = torch.cat([generated_ids, next_token], dim=1)
+
+            # Stop if we reach the end token
+            if next_token.item() == tokenizer.eos_token_id:
+                break
+
+    # Decode the generated text
+    generated_text = tokenizer.decode(generated_ids[0], skip_special_tokens=True)
+    return generated_text
+
+def interactive_inference(cache, model_path: str = "final_model.pt"):
+    """Interactive inference session"""
+    print("🤖 Starting interactive inference session")
+    print("Type 'quit' to exit")
+
+    # Load model and tokenizer
+    model, config = load_trained_model(model_path)
+
+    # Load tokenizer (assuming we have the same one used during training)
+    tokenizer = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-135M")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    while True:
+        try:
+            prompt = input("\n Enter your prompt: ")
+            if prompt.lower() in ['quit', 'exit', 'q']:
+                print("👋 Goodbye!")
+                break
+
+            if not prompt.strip():
+                continue
+
+            print("🔄 Generating...")
+            generated_text = generate_text(
+                cache, model, tokenizer, prompt,
+                max_length=150,
+                temperature=1.2,
+                top_k=15,
+                top_p=0.5
+            )
+
+            print(f"\n Generated text:")
+            print(f"📝 {generated_text}")
+
+        except KeyboardInterrupt:
+            print("\n👋 Goodbye!")
+            break
+        except Exception as e:
+            print(f"❌ Error: {e}")
+
+def demo_inference(cache = True ,model_path: str = "final_model.pt"):
+    """Run a quick demo of the model's capabilities"""
+    print("🎭 Running inference demo")
+
+    # Load model and tokenizer
+    model, config = load_trained_model(cache, model_path)
+    tokenizer = AutoTokenizer.from_pretrained("HuggingFaceTB/SmolLM-135M")
+    if tokenizer.pad_token is None:
+        tokenizer.pad_token = tokenizer.eos_token
+
+    # Demo prompts
+    demo_prompts = [
+        "The future of artificial intelligence",
+        "Once upon a time in a distant galaxy",
+        "The most important thing to remember is",
+        "In the year 2050, technology will",
+        "The best way to learn programming is"
+    ]
+
+    for i, prompt in enumerate(demo_prompts, 1):
+        print(f"\n Demo {i}: '{prompt}'")
+        print("-" * 50)
+
+        generated_text = generate_text(
+            cache ,model, tokenizer, prompt,
+            max_length=100,
+            temperature=0.7,
+            top_k=40,
+            top_p=0.85
+        )
+
+        print(f"📝 {generated_text}")
+        print()
+
